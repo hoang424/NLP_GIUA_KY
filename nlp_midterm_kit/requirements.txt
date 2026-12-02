@@ -1,0 +1,11 @@
+customtkinter
+pillow
+numpy
+pandas
+openpyxl
+scikit-learn
+pyvi
+wordcloud
+matplotlib
+spacy
+pyinstaller
