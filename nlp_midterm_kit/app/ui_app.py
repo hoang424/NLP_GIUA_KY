@@ -12,7 +12,7 @@ from tkinter import filedialog, messagebox
 import customtkinter as ctk
 from PIL import Image
 
-from .notebook_builder import CartItem, CellSpec, build_notebook_dict, save_notebook
+from .notebook_builder import CartItem, CellSpec, build_notebook_dict, format_preview_code, save_notebook
 from .nlp_engine import (
     TaskResult,
     convert_text_to_label_studio_payload,
@@ -77,12 +77,9 @@ class ResultViewer(ctk.CTkFrame):
         self.txt_out.delete("1.0", "end")
         self.txt_out.insert("end", res.summary_text)
 
-        # Render code cells combined cleanly
-        code_parts = []
-        for idx, c in enumerate(res.cells, 1):
-            code_parts.append(f"# --- Phần {idx}: {c.markdown} ---\n{c.code.strip()}\n")
+        # Render clean modular code preview with import & numbered section blocks
         self.txt_code.delete("1.0", "end")
-        self.txt_code.insert("end", "\n".join(code_parts))
+        self.txt_code.insert("end", format_preview_code(res.imports, res.cells))
 
         # Render images
         for child in self.img_scroll.winfo_children():
@@ -306,6 +303,7 @@ class NLPHelperApp(ctk.CTk):
             task_type=res.task_type,
             cells=[CellSpec(c.markdown, c.code, c.stdout, list(c.images_b64)) for c in res.cells],
             summary=f"{len(res.cells)} bước code",
+            imports=list(res.imports),
         )
         self.cart_items.append(item)
         self._update_cart_badge()
@@ -1240,15 +1238,21 @@ class NLPHelperApp(ctk.CTk):
         scroll = ctk.CTkScrollableFrame(win, fg_color="#F8FAFC")
         scroll.pack(fill="both", expand=True, padx=12, pady=12)
 
+        ctk.CTkLabel(scroll, text="Thư viện sử dụng cho câu này (tự động gộp lên đầu bài khi xuất):", font=(FONT_FAMILY, 13, "bold")).pack(anchor="w", padx=6, pady=(4, 2))
+        imp_tb = ctk.CTkTextbox(scroll, height=95, font=MONO_FONT, wrap="none")
+        imp_tb.pack(fill="x", padx=6, pady=(0, 10))
+        imp_tb.insert("end", "\n".join(item.imports))
+
         boxes: list[tuple[CellSpec, ctk.CTkTextbox]] = []
         for ci, cell in enumerate(item.cells, 1):
-            ctk.CTkLabel(scroll, text=f"Phần {ci}: {cell.markdown}", font=(FONT_FAMILY, 13, "bold")).pack(anchor="w", padx=6, pady=(8, 2))
+            ctk.CTkLabel(scroll, text=f"Mục {idx + 1}.{ci}: {cell.markdown}", font=(FONT_FAMILY, 13, "bold")).pack(anchor="w", padx=6, pady=(8, 2))
             tb = ctk.CTkTextbox(scroll, height=180, font=MONO_FONT, wrap="none")
             tb.pack(fill="x", padx=6, pady=(0, 8))
             tb.insert("end", cell.code)
             boxes.append((cell, tb))
 
         def save_changes():
+            item.imports = [ln.strip() for ln in imp_tb.get("1.0", "end").splitlines() if ln.strip()]
             for cell, tb in boxes:
                 cell.code = tb.get("1.0", "end").rstrip() + "\n"
             win.destroy()

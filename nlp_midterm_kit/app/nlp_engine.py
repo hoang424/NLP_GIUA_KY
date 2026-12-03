@@ -69,6 +69,15 @@ class TaskResult:
     preview_pngs: list[bytes] = field(default_factory=list)
     export_df: pd.DataFrame | None = None
     export_json: Any = None
+    imports: list[str] = field(default_factory=list)
+
+
+def _format_stopwords_block(words: list[str], var_name: str = "STOPWORDS_VI", per_line: int = 8) -> str:
+    if not words:
+        return f"{var_name} = set()"
+    chunks = [", ".join(repr(w) for w in words[i : i + per_line]) for i in range(0, len(words), per_line)]
+    body = ",\n    ".join(chunks)
+    return f"{var_name} = {{\n    {body},\n}}"
 
 
 def find_vietnamese_font() -> str | None:
@@ -391,82 +400,115 @@ def run_text_preprocess(
     fig.tight_layout()
     png_bytes, img_b64 = fig_to_png_bytes_and_b64(fig)
 
-    # Reproducible code cells
+    # Reproducible modular code cells (no inline imports)
+    imports = ["import os", "import re", "from collections import Counter", "import matplotlib.pyplot as plt", "from wordcloud import WordCloud"]
+    if use_pyvi:
+        imports.append("from pyvi import ViTokenizer")
+
     text_repr = repr(clean_input)
-    code1 = f"""import re
-from collections import Counter
-{"from pyvi import ViTokenizer" if use_pyvi else ""}
+    stop_block = (_format_stopwords_block(DEFAULT_VI_STOPWORDS, "STOPWORDS_VI") + "\n\n") if remove_stopwords else ""
+    tok_expr = "ViTokenizer.tokenize(van_ban)" if use_pyvi else "van_ban"
+    compound_guard = (
+        "        if not ('_' in w or (w[0].isupper() and len(w) > 1) or (w.isupper() and len(w) >= 2)):\n            continue\n"
+        if keep_compound_or_proper
+        else ""
+    )
+    norm_expr = "w.lower()" if lowercase else "w"
+    stop_guard = "        if w_norm.lower() in STOPWORDS_VI:\n            continue\n" if remove_stopwords else ""
 
-text = {text_repr}
+    code1 = f"""{stop_block}def tach_cau(van_ban: str) -> list[str]:
+    \"\"\"Tách đoạn văn bản tiếng Việt thành danh sách các câu.\"\"\"
+    return [c.strip() for c in re.split(r"(?<=[.!?])\\s+", van_ban.strip()) if c.strip()]
 
-# Tach cau va tach tu tieng Viet
-sentences = [s.strip() for s in re.split(r"(?<=[.!?])\\s+", text.strip()) if s.strip()]
-print(f"So cau: {{len(sentences)}}")
-for i, s in enumerate(sentences, 1):
-    print(f"[{{i}}] {{s}}")
 
-tokenized_text = {"ViTokenizer.tokenize(text)" if use_pyvi else "text"}
-clean_text = re.sub(r"[^\\w\\s]", " ", tokenized_text)
-stopwords = set({DEFAULT_VI_STOPWORDS if remove_stopwords else []})
+def tach_va_loc_tu(van_ban: str) -> list[str]:
+    \"\"\"Tách từ tiếng Việt và lọc bỏ dấu câu, chữ số theo cấu hình.\"\"\"
+    van_ban_tach_tu = {tok_expr}
+    van_ban_sach = re.sub(r"[^\\w\\s]", " ", van_ban_tach_tu)
+    ket_qua = []
+    for w in van_ban_sach.split():
+        if any(ch.isdigit() for ch in w):
+            continue
+{compound_guard}        w_norm = {norm_expr}
+        if len(w_norm) < {min_len}:
+            continue
+{stop_guard}        ket_qua.append(w_norm)
+    return ket_qua
 
-tokens = []
-for w in clean_text.split():
-    if any(ch.isdigit() for ch in w):
-        continue
-    {"if not ('_' in w or (w[0].isupper() and len(w) > 1) or (w.isupper() and len(w) >= 2)): continue" if keep_compound_or_proper else "# Giu tat ca cac tu hop le"}
-    w_norm = {"w.lower()" if lowercase else "w"}
-    if len(w_norm) < {min_len} or w_norm.lower() in stopwords:
-        continue
-    tokens.append(w_norm)
 
-print(f"\\nTong so token sau loc: {{len(tokens)}}")
-print("Mau tokens:", tokens[:40])
+van_ban_goc = {text_repr}
+ds_cau = tach_cau(van_ban_goc)
+ds_tu = tach_va_loc_tu(van_ban_goc)
+
+print(f"Số câu tách được: {{len(ds_cau)}}")
+for i, cau in enumerate(ds_cau, 1):
+    print(f"  [{{i}}] {{cau}}")
+print(f"\\nTổng số từ sau lọc: {{len(ds_tu)}}")
+print("Mẫu 30 từ đầu:", ds_tu[:30])
 """
 
-    code2 = f"""pattern = r"{regex_pattern}"
-matched_sentences = [s for s in sentences if pattern and re.search(pattern, s, flags=re.IGNORECASE)]
-print(f"So cau khop mau '{{pattern}}': {{len(matched_sentences)}}")
-for i, s in enumerate(matched_sentences, 1):
-    print(f"[{{i}}] {{s}}")
+    code2 = f"""def loc_cau_theo_mau(danh_sach_cau: list[str], mau_regex: str) -> list[str]:
+    \"\"\"Lọc các câu khớp mẫu biểu thức chính quy (không phân biệt hoa/thường).\"\"\"
+    if not mau_regex:
+        return []
+    return [c for c in danh_sach_cau if re.search(mau_regex, c, flags=re.IGNORECASE)]
+
+
+mau_tim_kiem = r"{regex_pattern}"
+ds_cau_khop = loc_cau_theo_mau(ds_cau, mau_tim_kiem)
+
+print(f"Số câu khớp mẫu r'{{mau_tim_kiem}}': {{len(ds_cau_khop)}}")
+for i, cau in enumerate(ds_cau_khop, 1):
+    print(f"  [{{i}}] {{cau}}")
 """
 
-    code3 = f"""import os
-from wordcloud import WordCloud
-import matplotlib.pyplot as plt
+    code3 = f"""def ve_wordcloud(danh_sach_tu: list[str], top_k: int = {topk}) -> dict[str, int]:
+    \"\"\"Thống kê tần suất top_k từ phổ biến nhất và vẽ biểu đồ WordCloud.\"\"\"
+    tan_suat = Counter(danh_sach_tu)
+    top_tu = dict(tan_suat.most_common(top_k))
 
-freq = Counter(tokens)
-top_freq = dict(freq.most_common({topk}))
-for w, c in top_freq.items():
-    print(f"{{w:<22}} : {{c}}")
+    font_candidates = [
+        r"C:\\Windows\\Fonts\\arial.ttf",
+        r"C:\\Windows\\Fonts\\segoeui.ttf",
+        r"C:\\Windows\\Fonts\\tahoma.ttf",
+    ]
+    font_path = next((p for p in font_candidates if os.path.exists(p)), None)
 
-font_candidates = [
-    r"C:\\Windows\\Fonts\\arial.ttf",
-    r"C:\\Windows\\Fonts\\segoeui.ttf",
-    r"C:\\Windows\\Fonts\\tahoma.ttf",
-]
-font_path = next((p for p in font_candidates if os.path.exists(p)), None)
+    wc = WordCloud(
+        width=1000,
+        height=500,
+        background_color="white",
+        font_path=font_path,
+    ).generate_from_frequencies(top_tu or {{"empty": 1}})
 
-wc = WordCloud(width=1000, height=500, background_color="white", font_path=font_path).generate_from_frequencies(top_freq)
-plt.figure(figsize=(10, 5))
-plt.imshow(wc, interpolation="bilinear")
-plt.axis("off")
-plt.tight_layout()
-plt.show()
+    plt.figure(figsize=(10, 5))
+    plt.imshow(wc, interpolation="bilinear")
+    plt.axis("off")
+    plt.title(f"WordCloud Top {{top_k}} từ xuất hiện nhiều nhất")
+    plt.tight_layout()
+    plt.show()
+    return top_tu
+
+
+top_tan_suat = ve_wordcloud(ds_tu, top_k={topk})
+for tu, so_lan in top_tan_suat.items():
+    print(f"  {{tu:<22}} : {{so_lan}}")
 """
 
     cells = [
         CellSpec(markdown="Tách câu và tách từ tiếng Việt", code=code1, stdout=stdout1),
-        CellSpec(markdown="Lọc câu theo mẫu (Regex)", code=code2, stdout=stdout2),
+        CellSpec(markdown="Lọc câu khớp mẫu cấu trúc (Regex)", code=code2, stdout=stdout2),
         CellSpec(markdown="Thống kê tần suất từ và vẽ WordCloud", code=code3, stdout=stdout3, images_b64=[img_b64]),
     ]
     full_summary = f"{stdout1}\n\n{'=' * 45}\n{stdout2}\n\n{'=' * 45}\n{stdout3}"
     return TaskResult(
-        default_heading="Câu 1: Tiền xử lý tiếng Việt, Regex & WordCloud",
+        default_heading="Tiền xử lý tiếng Việt, Regex & WordCloud",
         task_type="preprocess",
         summary_text=full_summary,
         cells=cells,
         preview_pngs=[png_bytes],
         export_df=pd.DataFrame(list(top_freq.items()), columns=["Từ", "Tần suất"]),
+        imports=imports,
     )
 
 
@@ -688,192 +730,261 @@ def run_classification(
     else:
         stdout3 = "Không có mẫu Test để dự báo (file không có sheet Test và không nhập câu thử)."
 
-    # Generate 100%-faithful Python code
+    # Generate 100%-faithful modular Python code (ONLY selected imports)
     vec_name = "TfidfVectorizer" if vectorizer == "tfidf" else "CountVectorizer"
+    imports = [
+        "from collections import Counter",
+        "import numpy as np",
+        "import pandas as pd",
+        "import matplotlib.pyplot as plt",
+        f"from sklearn.feature_extraction.text import {vec_name}",
+        "from sklearn.pipeline import make_pipeline",
+    ]
+    if mode == "multi_file":
+        imports.append("import os")
+    if remove_intersect:
+        imports.append("import re")
+    if use_pyvi:
+        imports.append("from pyvi import ViTokenizer")
+    if eval_mode == "kfold":
+        imports.append("from sklearn.model_selection import StratifiedKFold, cross_validate")
+    else:
+        imports.append("from sklearn.model_selection import train_test_split")
+        imports.append("from sklearn.metrics import accuracy_score, precision_score, recall_score, f1_score")
+    if "NaiveBayes" in selected_models:
+        imports.append("from sklearn.naive_bayes import MultinomialNB")
+    if "KNN" in selected_models:
+        imports.append("from sklearn.neighbors import KNeighborsClassifier")
+    if "MaxEnt" in selected_models:
+        imports.append("from sklearn.linear_model import LogisticRegression")
+    if "SVM" in selected_models:
+        imports.append("from sklearn.svm import SVC")
+
     if mode == "multi_file":
         paths_list_code = [_path_for_code(p, use_relative_path) for p in clean_paths]
-        load_code = f"""file_paths = {paths_list_code}
-texts, labels, test_texts = [], [], []
-for fp in file_paths:
-    lbl = os.path.splitext(os.path.basename(fp))[0]
-    df_f = pd.read_csv(fp) if fp.lower().endswith(".csv") else pd.read_excel(fp)
-    col = "{text_col}" if "{text_col}" in df_f.columns else df_f.columns[0]
-    vals = [v for v in df_f[col].dropna().astype(str).str.strip().tolist() if v]
-    texts.extend(vals)
-    labels.extend([lbl] * len(vals))
+        load_fn = f"""def doc_du_lieu() -> tuple[list[str], list[str], list[str]]:
+    \"\"\"Đọc nhiều file dữ liệu và dùng tên file làm nhãn lớp.\"\"\"
+    ds_duong_dan = {paths_list_code}
+    texts, labels, test_texts = [], [], []
+    for fp in ds_duong_dan:
+        nhan = os.path.splitext(os.path.basename(fp))[0]
+        df_f = pd.read_csv(fp) if fp.lower().endswith(".csv") else pd.read_excel(fp)
+        cot = "{text_col}" if "{text_col}" in df_f.columns else df_f.columns[0]
+        vals = [v for v in df_f[cot].dropna().astype(str).str.strip().tolist() if v]
+        texts.extend(vals)
+        labels.extend([nhan] * len(vals))
+    return texts, labels, test_texts
 """
     elif mode == "multi_sheet":
         fp_code = _path_for_code(clean_paths[0], use_relative_path)
-        load_code = f"""file_path = r"{fp_code}"
-sheets = pd.read_excel(file_path, sheet_name=None)
-texts, labels, test_texts = [], [], []
-for sname, df_s in sheets.items():
-    rows = df_s.fillna("").astype(str).agg(" ".join, axis=1).str.strip().tolist()
-    rows = [r for r in rows if r]
-    if sname.lower() == "{test_sheet.strip().lower()}":
-        test_texts.extend(rows)
-    else:
-        texts.extend(rows)
-        labels.extend([sname] * len(rows))
+        load_fn = f"""def doc_du_lieu() -> tuple[list[str], list[str], list[str]]:
+    \"\"\"Đọc file Excel nhiều sheet, lấy tên sheet làm nhãn và tách riêng sheet Test.\"\"\"
+    duong_dan = r"{fp_code}"
+    sheets = pd.read_excel(duong_dan, sheet_name=None)
+    texts, labels, test_texts = [], [], []
+    for ten_sheet, df_s in sheets.items():
+        dong = df_s.fillna("").astype(str).agg(" ".join, axis=1).str.strip().tolist()
+        dong = [r for r in dong if r]
+        if ten_sheet.lower() == "{test_sheet.strip().lower()}":
+            test_texts.extend(dong)
+        else:
+            texts.extend(dong)
+            labels.extend([ten_sheet] * len(dong))
+    return texts, labels, test_texts
 """
     else:
         fp_code = _path_for_code(clean_paths[0], use_relative_path)
-        load_code = f"""file_path = r"{fp_code}"
-df = pd.read_csv(file_path) if file_path.lower().endswith(".csv") else pd.read_excel(file_path)
-has_lbl = df["{label_col}"].notna() & (df["{label_col}"].astype(str).str.strip() != "")
-df_train = df[has_lbl & df["{text_col}"].notna()]
-df_test = df[(~has_lbl) & df["{text_col}"].notna()]
-texts = df_train["{text_col}"].astype(str).tolist()
-labels = df_train["{label_col}"].astype(str).tolist()
-test_texts = df_test["{text_col}"].astype(str).tolist()
+        load_fn = f"""def doc_du_lieu() -> tuple[list[str], list[str], list[str]]:
+    \"\"\"Đọc bảng dữ liệu và tách mẫu có nhãn (Train) với mẫu chưa có nhãn (Test).\"\"\"
+    duong_dan = r"{fp_code}"
+    df = pd.read_csv(duong_dan) if duong_dan.lower().endswith(".csv") else pd.read_excel(duong_dan)
+    co_nhan = df["{label_col}"].notna() & (df["{label_col}"].astype(str).str.strip() != "")
+    df_train = df[co_nhan & df["{text_col}"].notna()]
+    df_test = df[(~co_nhan) & df["{text_col}"].notna()]
+    texts = df_train["{text_col}"].astype(str).tolist()
+    labels = df_train["{label_col}"].astype(str).tolist()
+    test_texts = df_test["{text_col}"].astype(str).tolist()
+    return texts, labels, test_texts
 """
 
+    extra_line = ""
     if extra_test_texts:
         extra_clean = [t.strip() for t in extra_test_texts if t.strip()]
-        load_code += f"test_texts.extend({extra_clean})\n"
+        extra_line = f"\ntest_texts.extend({extra_clean})"
 
-    intersect_code = ""
+    tok_helper = (
+        "def tien_xu_ly_ds(ds_van_ban: list[str]) -> list[str]:\n"
+        "    \"\"\"Tách từ ghép tiếng Việt bằng PyVi cho danh sách văn bản.\"\"\"\n"
+        "    return [ViTokenizer.tokenize(t) for t in ds_van_ban]\n"
+        if use_pyvi
+        else "def tien_xu_ly_ds(ds_van_ban: list[str]) -> list[str]:\n"
+        "    return [str(t).strip() for t in ds_van_ban]\n"
+    )
+
     if remove_intersect:
-        intersect_code = """
-# Loai bo cac tu xuat hien chung o tat ca cac lop (set.intersection)
-class_vocabs = {}
-for txt, lbl in zip(X_tok, labels):
-    ws = set(re.sub(r"[^\\w\\s]", " ", txt.lower()).split())
-    class_vocabs.setdefault(lbl, set()).update(ws)
-sets = list(class_vocabs.values())
-custom_stop = sorted(sets[0].intersection(*sets[1:])) if len(sets) >= 2 else None
+        intersect_fn = """
+
+def tim_tu_giao_cac_lop(X_tok: list[str], labels: list[str]) -> list[str] | None:
+    \"\"\"Tìm tập từ xuất hiện chung ở tất cả các lớp để loại bỏ khi vector hóa.\"\"\"
+    tu_vung_lop = {}
+    for txt, lbl in zip(X_tok, labels):
+        ws = set(re.sub(r"[^\\w\\s]", " ", txt.lower()).split())
+        tu_vung_lop.setdefault(lbl, set()).update(ws)
+    ds_tap = list(tu_vung_lop.values())
+    return sorted(ds_tap[0].intersection(*ds_tap[1:])) if len(ds_tap) >= 2 else None
 """
+        intersect_call = "custom_stop = tim_tu_giao_cac_lop(X_tok, labels)"
     else:
-        intersect_code = "\ncustom_stop = None\n"
+        intersect_fn = ""
+        intersect_call = "custom_stop = None"
 
-    code1 = f"""import os, re
-from collections import Counter
-import pandas as pd
-{"from pyvi import ViTokenizer" if use_pyvi else ""}
+    code1 = f"""{load_fn}
 
-{load_code}
-X_tok = [{"ViTokenizer.tokenize(t)" if use_pyvi else "t"} for t in texts]
-X_test_tok = [{"ViTokenizer.tokenize(t)" if use_pyvi else "t"} for t in test_texts]
-{intersect_code}
-print("So mau train:", len(texts), "| Phan bo lop:", dict(Counter(labels)))
-print("So mau test:", len(test_texts))
+{tok_helper}{intersect_fn}
+
+texts, labels, test_texts = doc_du_lieu(){extra_line}
+X_tok = tien_xu_ly_ds(texts)
+X_test_tok = tien_xu_ly_ds(test_texts)
+{intersect_call}
+
+print("Số mẫu huấn luyện:", len(texts), "| Phân bố lớp:", dict(Counter(labels)))
+print("Số mẫu Test:", len(test_texts))
 """
 
     model_lines = []
     if "NaiveBayes" in selected_models:
-        model_lines.append('    "NaiveBayes": MultinomialNB(),')
+        model_lines.append('        "NaiveBayes": MultinomialNB(),')
     if "KNN" in selected_models:
-        model_lines.append(f'    "KNN(cosine,k={knn_k})": KNeighborsClassifier(n_neighbors={knn_k}, metric="cosine"),')
+        model_lines.append(f'        "KNN(cosine,k={knn_k})": KNeighborsClassifier(n_neighbors={knn_k}, metric="cosine"),')
     if "MaxEnt" in selected_models:
-        model_lines.append('    "MaxEnt(LogReg)": LogisticRegression(max_iter=1000, random_state=42),')
+        model_lines.append('        "MaxEnt(LogReg)": LogisticRegression(max_iter=1000, random_state=42),')
     if "SVM" in selected_models:
-        model_lines.append('    "SVM(linear)": SVC(kernel="linear", random_state=42),')
-    models_dict_str = "{\n" + "\n".join(model_lines) + "\n}"
+        model_lines.append('        "SVM(linear)": SVC(kernel="linear", random_state=42),')
+    models_dict_str = "{\n" + "\n".join(model_lines) + "\n    }"
 
     if eval_mode == "kfold":
-        eval_code_body = f"""cv = StratifiedKFold(n_splits={actual_k}, shuffle=True, random_state=42)
-results = []
-trained_pipes = {{}}
+        eval_fn = f"""def danh_gia_mo_hinh(X_tok: list[str], labels: list[str], ds_mo_hinh: dict) -> tuple[pd.DataFrame, dict]:
+    \"\"\"Đánh giá các mô hình bằng {actual_k}-Fold Cross-Validation và huấn luyện toàn bộ dữ liệu.\"\"\"
+    cv = StratifiedKFold(n_splits={actual_k}, shuffle=True, random_state=42)
+    ket_qua = []
+    trained_pipes = {{}}
 
-for name, clf in models.items():
-    pipe = make_pipeline({vec_name}(stop_words=custom_stop), clf)
-    sc = cross_validate(
-        pipe, X_tok, labels, cv=cv,
-        scoring=["accuracy", "precision_micro", "recall_micro", "f1_micro", "precision_macro", "recall_macro", "f1_macro"]
-    )
-    results.append({{
-        "Model": name,
-        "Accuracy": sc["test_accuracy"].mean(),
-        "Prec-micro": sc["test_precision_micro"].mean(),
-        "Rec-micro": sc["test_recall_micro"].mean(),
-        "F1-micro": sc["test_f1_micro"].mean(),
-        "Prec-macro": sc["test_precision_macro"].mean(),
-        "Rec-macro": sc["test_recall_macro"].mean(),
-        "F1-macro": sc["test_f1_macro"].mean(),
-    }})
-    pipe.fit(X_tok, labels)
-    trained_pipes[name] = pipe
+    for ten_mh, clf in ds_mo_hinh.items():
+        pipe = make_pipeline({vec_name}(stop_words=custom_stop), clf)
+        sc = cross_validate(
+            pipe,
+            X_tok,
+            labels,
+            cv=cv,
+            scoring=[
+                "accuracy", "precision_micro", "recall_micro", "f1_micro",
+                "precision_macro", "recall_macro", "f1_macro",
+            ],
+        )
+        ket_qua.append({{
+            "Model": ten_mh,
+            "Accuracy": sc["test_accuracy"].mean(),
+            "Prec-micro": sc["test_precision_micro"].mean(),
+            "Rec-micro": sc["test_recall_micro"].mean(),
+            "F1-micro": sc["test_f1_micro"].mean(),
+            "Prec-macro": sc["test_precision_macro"].mean(),
+            "Rec-macro": sc["test_recall_macro"].mean(),
+            "F1-macro": sc["test_f1_macro"].mean(),
+        }})
+        pipe.fit(X_tok, labels)
+        trained_pipes[ten_mh] = pipe
+
+    return pd.DataFrame(ket_qua), trained_pipes
 """
     else:
-        eval_code_body = f"""X_tr, X_te, y_tr, y_te = train_test_split(X_tok, labels, test_size={test_size}, stratify=labels, random_state=42)
-results = []
-trained_pipes = {{}}
+        eval_fn = f"""def danh_gia_mo_hinh(X_tok: list[str], labels: list[str], ds_mo_hinh: dict) -> tuple[pd.DataFrame, dict]:
+    \"\"\"Đánh giá các mô hình trên tập chia Train/Test và huấn luyện lại trên toàn bộ dữ liệu.\"\"\"
+    X_tr, X_te, y_tr, y_te = train_test_split(
+        X_tok, labels, test_size={test_size}, stratify=labels, random_state=42
+    )
+    ket_qua = []
+    trained_pipes = {{}}
 
-for name, clf in models.items():
-    pipe = make_pipeline({vec_name}(stop_words=custom_stop), clf)
-    pipe.fit(X_tr, y_tr)
-    y_pred = pipe.predict(X_te)
-    results.append({{
-        "Model": name,
-        "Accuracy": accuracy_score(y_te, y_pred),
-        "Prec-micro": precision_score(y_te, y_pred, average="micro", zero_division=0),
-        "Rec-micro": recall_score(y_te, y_pred, average="micro", zero_division=0),
-        "F1-micro": f1_score(y_te, y_pred, average="micro", zero_division=0),
-        "Prec-macro": precision_score(y_te, y_pred, average="macro", zero_division=0),
-        "Rec-macro": recall_score(y_te, y_pred, average="macro", zero_division=0),
-        "F1-macro": f1_score(y_te, y_pred, average="macro", zero_division=0),
-    }})
-    pipe.fit(X_tok, labels)
-    trained_pipes[name] = pipe
+    for ten_mh, clf in ds_mo_hinh.items():
+        pipe = make_pipeline({vec_name}(stop_words=custom_stop), clf)
+        pipe.fit(X_tr, y_tr)
+        y_pred = pipe.predict(X_te)
+        ket_qua.append({{
+            "Model": ten_mh,
+            "Accuracy": accuracy_score(y_te, y_pred),
+            "Prec-micro": precision_score(y_te, y_pred, average="micro", zero_division=0),
+            "Rec-micro": recall_score(y_te, y_pred, average="micro", zero_division=0),
+            "F1-micro": f1_score(y_te, y_pred, average="micro", zero_division=0),
+            "Prec-macro": precision_score(y_te, y_pred, average="macro", zero_division=0),
+            "Rec-macro": recall_score(y_te, y_pred, average="macro", zero_division=0),
+            "F1-macro": f1_score(y_te, y_pred, average="macro", zero_division=0),
+        }})
+        pipe.fit(X_tok, labels)
+        trained_pipes[ten_mh] = pipe
+
+    return pd.DataFrame(ket_qua), trained_pipes
 """
 
-    code2 = f"""import numpy as np
-import matplotlib.pyplot as plt
-from sklearn.feature_extraction.text import {vec_name}
-from sklearn.model_selection import StratifiedKFold, cross_validate, train_test_split
-from sklearn.pipeline import make_pipeline
-from sklearn.naive_bayes import MultinomialNB
-from sklearn.neighbors import KNeighborsClassifier
-from sklearn.linear_model import LogisticRegression
-from sklearn.svm import SVC
-from sklearn.metrics import accuracy_score, precision_score, recall_score, f1_score
+    code2 = f"""{eval_fn}
 
-models = {models_dict_str}
+def ve_bieu_do_hieu_nang(bang_ket_qua: pd.DataFrame) -> None:
+    \"\"\"Vẽ biểu đồ cột so sánh Accuracy, F1-micro và F1-macro giữa các mô hình.\"\"\"
+    x = np.arange(len(bang_ket_qua))
+    w = 0.25
+    plt.figure(figsize=(8.5, 4.2))
+    plt.bar(x - w, bang_ket_qua["Accuracy"], w, label="Accuracy")
+    plt.bar(x, bang_ket_qua["F1-micro"], w, label="F1-micro")
+    plt.bar(x + w, bang_ket_qua["F1-macro"], w, label="F1-macro")
+    plt.xticks(x, bang_ket_qua["Model"])
+    plt.ylim(0, 1.1)
+    plt.ylabel("Điểm số")
+    plt.title("So sánh hiệu năng các mô hình phân lớp")
+    plt.legend(loc="lower right")
+    plt.grid(axis="y", linestyle="--", alpha=0.4)
+    plt.tight_layout()
+    plt.show()
 
-{eval_code_body}
-eval_df = pd.DataFrame(results)
+
+ds_mo_hinh = {models_dict_str}
+eval_df, trained_pipes = danh_gia_mo_hinh(X_tok, labels, ds_mo_hinh)
 print(eval_df.to_string(index=False))
-
-x = np.arange(len(results))
-w = 0.25
-plt.figure(figsize=(8.5, 4.2))
-plt.bar(x - w, eval_df["Accuracy"], w, label="Accuracy")
-plt.bar(x, eval_df["F1-micro"], w, label="F1-micro")
-plt.bar(x + w, eval_df["F1-macro"], w, label="F1-macro")
-plt.xticks(x, eval_df["Model"])
-plt.ylim(0, 1.1)
-plt.legend()
-plt.title("So sanh hieu nang cac mo hinh")
-plt.tight_layout()
-plt.show()
+ve_bieu_do_hieu_nang(eval_df)
 """
 
-    code3 = """if X_test_tok:
-    rows_pred = []
-    for i, raw_t in enumerate(test_texts):
-        row = {"Van_ban": raw_t}
-        for name, pipe in trained_pipes.items():
-            row[name] = pipe.predict([X_test_tok[i]])[0]
-        rows_pred.append(row)
-    pred_df = pd.DataFrame(rows_pred)
+    code3 = """def du_bao_tap_test(trained_pipes: dict, test_texts: list[str], X_test_tok: list[str]) -> pd.DataFrame | None:
+    \"\"\"Dự báo nhãn cho tập văn bản Test bằng các mô hình đã huấn luyện.\"\"\"
+    if not X_test_tok:
+        return None
+    ket_qua_du_bao = []
+    for i, van_ban in enumerate(test_texts):
+        dong = {"Văn bản Test": van_ban}
+        for ten_mh, pipe in trained_pipes.items():
+            dong[ten_mh] = pipe.predict([X_test_tok[i]])[0]
+        ket_qua_du_bao.append(dong)
+    return pd.DataFrame(ket_qua_du_bao)
+
+
+pred_df = du_bao_tap_test(trained_pipes, test_texts, X_test_tok)
+if pred_df is not None:
     print(pred_df.to_string(index=False))
 else:
-    print("Khong co du lieu Test.")
+    print("Không có dữ liệu Test để dự báo.")
 """
 
     cells = [
-        CellSpec(markdown="Đọc dữ liệu và tách từ tiếng Việt", code=code1, stdout=stdout1),
+        CellSpec(markdown="Đọc dữ liệu và tiền xử lý tiếng Việt", code=code1, stdout=stdout1),
         CellSpec(markdown="Huấn luyện, đánh giá mô hình và vẽ biểu đồ so sánh", code=code2, stdout=stdout2, images_b64=[img_b64]),
-        CellSpec(markdown="Dự báo nhãn cho tập Test", code=code3, stdout=stdout3),
+        CellSpec(markdown="Dự báo nhãn cho tập dữ liệu Test", code=code3, stdout=stdout3),
     ]
     full_summary = f"{stdout1}\n\n{'=' * 55}\n{stdout2}\n\n{'=' * 55}\n{stdout3}"
     return TaskResult(
-        default_heading="Câu 2: Phân lớp văn bản & Đánh giá mô hình",
+        default_heading="Phân lớp văn bản & Đánh giá mô hình",
         task_type="classification",
         summary_text=full_summary,
         cells=cells,
         preview_pngs=[png_bytes],
         export_df=export_df if export_df is not None else eval_df,
+        imports=imports,
     )
 
 
@@ -982,58 +1093,105 @@ def run_semi_supervised(
 
     if from_file and file_path:
         fp_code = _path_for_code(file_path, use_relative_path)
-        data_code = f'df = pd.read_csv(r"{fp_code}") if r"{fp_code}".lower().endswith(".csv") else pd.read_excel(r"{fp_code}")'
+        data_code = f'df_cam_xuc = pd.read_csv(r"{fp_code}") if r"{fp_code}".lower().endswith(".csv") else pd.read_excel(r"{fp_code}")'
     else:
-        data_code = f'df = pd.DataFrame({df.to_dict(orient="list")!r})'
+        data_code = f'df_cam_xuc = pd.DataFrame({df.to_dict(orient="list")!r})'
 
+    imports = [
+        "import numpy as np",
+        "import pandas as pd",
+        "import matplotlib.pyplot as plt",
+        "from pyvi import ViTokenizer",
+        "from sklearn.feature_extraction.text import TfidfVectorizer",
+    ]
     if algo == "label_spreading":
-        model_code = """n_comp = min(50, max(2, X.shape[0] - 1), max(2, X.shape[1] - 1))
-X_dense = TruncatedSVD(n_components=n_comp, random_state=42).fit_transform(X) if X.shape[1] > 2 else X.toarray()
-clf = LabelSpreading(kernel="knn", n_neighbors=min(7, max(2, len(df) - 1)))
-clf.fit(X_dense, y_semi)
-df["nhan_du_bao"] = [id2lbl[int(p)] for p in clf.predict(X_dense)]"""
+        imports.extend([
+            "from sklearn.decomposition import TruncatedSVD",
+            "from sklearn.semi_supervised import LabelSpreading",
+        ])
+        train_fn = """def huan_luyen_ban_giam_sat(X_tok: list[str], y_semi: np.ndarray, id2lbl: dict) -> list[str]:
+    \"\"\"Vector hóa TF-IDF, giảm chiều SVD và lan truyền nhãn với LabelSpreading.\"\"\"
+    X = TfidfVectorizer().fit_transform(X_tok)
+    n_comp = min(50, max(2, X.shape[0] - 1), max(2, X.shape[1] - 1))
+    X_dense = TruncatedSVD(n_components=n_comp, random_state=42).fit_transform(X) if X.shape[1] > 2 else X.toarray()
+    clf = LabelSpreading(kernel="knn", n_neighbors=min(7, max(2, len(X_tok) - 1)))
+    clf.fit(X_dense, y_semi)
+    return [id2lbl[int(p)] for p in clf.predict(X_dense)]
+"""
     else:
-        model_code = f"""clf = SelfTrainingClassifier(LogisticRegression(max_iter=1000, random_state=42), threshold={threshold})
-clf.fit(X, y_semi)
-df["nhan_du_bao"] = [id2lbl[int(p)] for p in clf.predict(X)]"""
+        imports.extend([
+            "from sklearn.linear_model import LogisticRegression",
+            "from sklearn.semi_supervised import SelfTrainingClassifier",
+        ])
+        train_fn = f"""def huan_luyen_ban_giam_sat(X_tok: list[str], y_semi: np.ndarray, id2lbl: dict) -> list[str]:
+    \"\"\"Vector hóa TF-IDF và huấn luyện SelfTrainingClassifier.\"\"\"
+    X = TfidfVectorizer().fit_transform(X_tok)
+    clf = SelfTrainingClassifier(LogisticRegression(max_iter=1000, random_state=42), threshold={threshold})
+    clf.fit(X, y_semi)
+    return [id2lbl[int(p)] for p in clf.predict(X)]
+"""
 
-    code = f"""import numpy as np
-import pandas as pd
-import matplotlib.pyplot as plt
-from pyvi import ViTokenizer
-from sklearn.feature_extraction.text import TfidfVectorizer
-from sklearn.decomposition import TruncatedSVD
-from sklearn.linear_model import LogisticRegression
-from sklearn.semi_supervised import SelfTrainingClassifier, LabelSpreading
+    stdout_semi_1 = f"Tổng số mẫu: {len(raw_texts)} | Đã gán nhãn sẵn: {int((y_semi != -1).sum())} | Chưa có nhãn: {int((y_semi == -1).sum())}"
+    stdout_semi_2 = f"Đã huấn luyện xong mô hình: {algo_name}\nPhân bố nhãn sau dự báo: {dist}"
+    stdout_semi_3 = "\n".join(out_lines[3:])
+
+    code_semi_1 = f"""def ma_hoa_nhan_ban_giam_sat(df: pd.DataFrame, cot_text: str, cot_nhan: str):
+    \"\"\"Tách từ tiếng Việt và chuyển nhãn chưa gán thành -1.\"\"\"
+    X_tok = [ViTokenizer.tokenize(str(t)) for t in df[cot_text].fillna("")]
+    raw_y = df[cot_nhan].tolist()
+    ds_nhan = sorted({{
+        str(v).strip() for v in raw_y
+        if pd.notna(v) and str(v).strip().lower() not in ("", "-1", "nan", "none")
+    }})
+    lbl2id = {{lbl: i for i, lbl in enumerate(ds_nhan)}}
+    id2lbl = {{i: lbl for lbl, i in lbl2id.items()}}
+    y_semi = np.array([
+        lbl2id[str(v).strip()] if (pd.notna(v) and str(v).strip() in lbl2id) else -1
+        for v in raw_y
+    ])
+    return X_tok, y_semi, id2lbl
+
 
 {data_code}
-texts = [ViTokenizer.tokenize(str(t)) for t in df["{tcol}"].fillna("")]
+X_tok_semi, y_semi, id2lbl_semi = ma_hoa_nhan_ban_giam_sat(df_cam_xuc, "{tcol}", "{lcol}")
+print(f"Tổng mẫu: {{len(X_tok_semi)}} | Đã gán nhãn: {{(y_semi != -1).sum()}} | Chưa nhãn: {{(y_semi == -1).sum()}}")
+"""
 
-raw_y = df["{lcol}"].tolist()
-unique_lbls = sorted({{str(v).strip() for v in raw_y if pd.notna(v) and str(v).strip().lower() not in ("", "-1", "nan", "none")}})
-lbl2id = {{lbl: i for i, lbl in enumerate(unique_lbls)}}
-id2lbl = {{i: lbl for lbl, i in lbl2id.items()}}
-y_semi = np.array([lbl2id[str(v).strip()] if (pd.notna(v) and str(v).strip() in lbl2id) else -1 for v in raw_y])
+    code_semi_2 = f"""{train_fn}
 
-X = TfidfVectorizer().fit_transform(texts)
-{model_code}
+df_cam_xuc["nhan_du_bao"] = huan_luyen_ban_giam_sat(X_tok_semi, y_semi, id2lbl_semi)
+print("Phân bố nhãn sau dự báo:")
+print(df_cam_xuc["nhan_du_bao"].value_counts())
+"""
 
-counts = df["nhan_du_bao"].value_counts()
-print(counts)
-print(df[["{tcol}", "{lcol}", "nhan_du_bao"]].head(20))
+    code_semi_3 = f"""def ve_phan_bo_nhan(df: pd.DataFrame, cot_kq: str = "nhan_du_bao") -> None:
+    \"\"\"Hiển thị mẫu dự báo và vẽ biểu đồ phân bố nhãn.\"\"\"
+    print(df[["{tcol}", "{lcol}", cot_kq]].head(20).to_string(index=False))
+    counts = df[cot_kq].value_counts()
+    plt.figure(figsize=(6.5, 3.8))
+    counts.plot(kind="bar", color=["#2563EB", "#10B981", "#F59E0B", "#EF4444"][: len(counts)])
+    plt.title("Phân bố nhãn sau học bán giám sát ({algo_name})")
+    plt.ylabel("Số lượng bình luận")
+    plt.xticks(rotation=0)
+    plt.tight_layout()
+    plt.show()
 
-counts.plot(kind="bar", title="Phan bo nhan ban giam sat")
-plt.tight_layout()
-plt.show()
+
+ve_phan_bo_nhan(df_cam_xuc)
 """
 
     return TaskResult(
         default_heading="Phân tích cảm xúc bán giám sát (Semi-Supervised)",
         task_type="semi_supervised",
         summary_text=stdout,
-        cells=[CellSpec(markdown="Phân lớp bán giám sát (Semi-Supervised)", code=code, stdout=stdout, images_b64=[img_b64])],
+        cells=[
+            CellSpec(markdown="Đọc dữ liệu và mã hóa nhãn bán giám sát", code=code_semi_1, stdout=stdout_semi_1),
+            CellSpec(markdown="Huấn luyện mô hình tự gán nhãn", code=code_semi_2, stdout=stdout_semi_2),
+            CellSpec(markdown="Thống kê kết quả và vẽ biểu đồ phân bố nhãn", code=code_semi_3, stdout=stdout_semi_3, images_b64=[img_b64]),
+        ],
         preview_pngs=[png_bytes],
         export_df=out_df,
+        imports=imports,
     )
 
 
@@ -1121,50 +1279,89 @@ def run_turney_sopmi(
 
     if from_file and file_path:
         fp_code = _path_for_code(file_path, use_relative_path)
-        data_code = f'df = pd.read_csv(r"{fp_code}") if r"{fp_code}".lower().endswith(".csv") else pd.read_excel(r"{fp_code}")'
+        data_code = f'df_sopmi = pd.read_csv(r"{fp_code}") if r"{fp_code}".lower().endswith(".csv") else pd.read_excel(r"{fp_code}")'
     else:
-        data_code = f'df = pd.DataFrame({df[[tcol]].to_dict(orient="list")!r})'
+        data_code = f'df_sopmi = pd.DataFrame({df[[tcol]].to_dict(orient="list")!r})'
 
-    code = f"""import math, re
-import pandas as pd
-import matplotlib.pyplot as plt
-from pyvi import ViTokenizer
+    imports = [
+        "import math",
+        "import re",
+        "import pandas as pd",
+        "import matplotlib.pyplot as plt",
+        "from pyvi import ViTokenizer",
+    ]
+    stop_block = _format_stopwords_block(DEFAULT_VI_STOPWORDS, "STOPWORDS_VI")
+
+    stdout_t1 = f"Số bình luận: {len(raw_texts)} | Seed tích cực: {pos_seeds} | Seed tiêu cực: {neg_seeds}"
+    stdout_t2 = "\n".join(out_lines[4:8])
+    stdout_t3 = f"Phân bố SO-PMI: {dist}\n" + "\n".join(out_lines[8:])
+
+    code_t1 = f"""{stop_block}
+
+
+def tach_tap_tu(van_ban: str) -> set[str]:
+    \"\"\"Tách từ tiếng Việt bằng PyVi và trả về tập từ sạch của một bình luận.\"\"\"
+    sach = re.sub(r"[^\\w\\s]", " ", ViTokenizer.tokenize(str(van_ban)).lower())
+    return {{w for w in sach.split() if len(w) >= 2 and not any(c.isdigit() for c in w) and w not in STOPWORDS_VI}}
+
 
 {data_code}
 pos_set = set({pos_seeds})
 neg_set = set({neg_seeds})
-stopwords = set({DEFAULT_VI_STOPWORDS})
+doc_sets = [tach_tap_tu(t) for t in df_sopmi["{tcol}"].fillna("")]
+print(f"Đã xử lý {{len(doc_sets)}} bình luận.")
+"""
 
-def tok(s):
-    cleaned = re.sub(r"[^\\w\\s]", " ", ViTokenizer.tokenize(str(s)).lower())
-    return {{w for w in cleaned.split() if len(w) >= 2 and not any(c.isdigit() for c in w) and w not in stopwords}}
+    code_t2 = """def tinh_sopmi_tu_vung(doc_sets: list[set[str]], pos_set: set[str], neg_set: set[str], eps: float = 0.5) -> dict[str, float]:
+    \"\"\"Tính điểm định hướng cảm xúc SO(w) = PMI(w, pos) - PMI(w, neg) cho từng từ.\"\"\"
+    hits_pos = sum(1 for ds in doc_sets if ds & pos_set)
+    hits_neg = sum(1 for ds in doc_sets if ds & neg_set)
+    vocab = sorted({w for ds in doc_sets for w in ds} - pos_set - neg_set)
 
-doc_sets = [tok(t) for t in df["{tcol}"].fillna("")]
-hits_pos = sum(1 for ds in doc_sets if ds & pos_set)
-hits_neg = sum(1 for ds in doc_sets if ds & neg_set)
-vocab = sorted({{w for ds in doc_sets for w in ds}} - pos_set - neg_set)
+    so_word = {}
+    for w in vocab:
+        h_wp = sum(1 for ds in doc_sets if (w in ds) and (ds & pos_set))
+        h_wn = sum(1 for ds in doc_sets if (w in ds) and (ds & neg_set))
+        so_word[w] = math.log2(((h_wp + eps) * (hits_neg + eps)) / ((h_wn + eps) * (hits_pos + eps)))
+    return so_word
 
-eps = 0.5
-so_word = {{}}
-for w in vocab:
-    h_wp = sum(1 for ds in doc_sets if (w in ds) and (ds & pos_set))
-    h_wn = sum(1 for ds in doc_sets if (w in ds) and (ds & neg_set))
-    so_word[w] = math.log2(((h_wp + eps) * (hits_neg + eps)) / ((h_wn + eps) * (hits_pos + eps)))
 
-print("Top Positive:", sorted(so_word.items(), key=lambda x: x[1], reverse=True)[:10])
-print("Top Negative:", sorted(so_word.items(), key=lambda x: x[1])[:10])
+so_word = tinh_sopmi_tu_vung(doc_sets, pos_set, neg_set)
+print("Top từ tích cực:", sorted(so_word.items(), key=lambda x: x[1], reverse=True)[:10])
+print("Top từ tiêu cực:", sorted(so_word.items(), key=lambda x: x[1])[:10])
+"""
 
-scores = []
-for ds in doc_sets:
-    vals = [so_word[w] for w in ds if w in so_word] + [1.0 for w in ds if w in pos_set] + [-1.0 for w in ds if w in neg_set]
-    scores.append(sum(vals) / len(vals) if vals else 0.0)
+    code_t3 = f"""def phan_loai_binh_luan_sopmi(
+    df: pd.DataFrame,
+    doc_sets: list[set[str]],
+    so_word: dict[str, float],
+    pos_set: set[str],
+    neg_set: set[str],
+) -> pd.DataFrame:
+    \"\"\"Tính điểm cảm xúc trung bình của từng bình luận và gán nhãn Positive/Negative.\"\"\"
+    scores = []
+    for ds in doc_sets:
+        vals = [so_word[w] for w in ds if w in so_word]
+        vals.extend(1.0 for w in ds if w in pos_set)
+        vals.extend(-1.0 for w in ds if w in neg_set)
+        scores.append(sum(vals) / len(vals) if vals else 0.0)
 
-df["SO_score"] = scores
-df["SO_label"] = df["SO_score"].apply(lambda x: "Positive" if x >= 0 else "Negative")
-print(df["SO_label"].value_counts())
-print(df[["{tcol}", "SO_score", "SO_label"]].head(15))
+    ket_qua = df.copy()
+    ket_qua["SO_score"] = scores
+    ket_qua["SO_label"] = ket_qua["SO_score"].apply(lambda x: "Positive" if x >= 0 else "Negative")
+    return ket_qua
 
-df["SO_label"].value_counts().plot(kind="bar", title="Phan bo cam xuc Turney SO-PMI")
+
+df_sopmi = phan_loai_binh_luan_sopmi(df_sopmi, doc_sets, so_word, pos_set, neg_set)
+print(df_sopmi["SO_label"].value_counts())
+print(df_sopmi[["{tcol}", "SO_score", "SO_label"]].head(15).to_string(index=False))
+
+counts = df_sopmi["SO_label"].value_counts()
+plt.figure(figsize=(6.5, 3.8))
+counts.plot(kind="bar", color=["#10B981" if k == "Positive" else "#EF4444" for k in counts.index])
+plt.title("Phân bố cảm xúc theo Turney SO-PMI")
+plt.ylabel("Số lượng bình luận")
+plt.xticks(rotation=0)
 plt.tight_layout()
 plt.show()
 """
@@ -1173,9 +1370,14 @@ plt.show()
         default_heading="Phân tích cảm xúc không giám sát (Turney SO-PMI)",
         task_type="turney_sopmi",
         summary_text=stdout,
-        cells=[CellSpec(markdown="Tính điểm phân cực cảm xúc Turney SO-PMI", code=code, stdout=stdout, images_b64=[img_b64])],
+        cells=[
+            CellSpec(markdown="Đọc dữ liệu và trích xuất tập từ vựng mỗi bình luận", code=code_t1, stdout=stdout_t1),
+            CellSpec(markdown="Tính điểm phân cực từ vựng theo công thức Turney SO-PMI", code=code_t2, stdout=stdout_t2),
+            CellSpec(markdown="Phân loại cảm xúc bình luận và trực quan hóa", code=code_t3, stdout=stdout_t3, images_b64=[img_b64]),
+        ],
         preview_pngs=[png_bytes],
         export_df=out_df,
+        imports=imports,
     )
 
 
@@ -1304,43 +1506,56 @@ def run_clustering_topic(
 
     fp_code = _path_for_code(file_path, use_relative_path)
     vec_code = "CountVectorizer" if (use_lda or vectorizer == "bow") else "TfidfVectorizer"
-    stop_code = f"list({DEFAULT_VI_STOPWORDS})" if remove_stopwords else "None"
-    red_code = f"LatentDirichletAllocation(n_components=K, random_state=42)" if use_lda else "TruncatedSVD(n_components=min(K, X.shape[1]-1, X.shape[0]-1), random_state=42)"
+    red_cls = "LatentDirichletAllocation" if use_lda else "TruncatedSVD"
 
-    code1 = f"""import numpy as np
-import pandas as pd
-from pyvi import ViTokenizer
-from sklearn.feature_extraction.text import {vec_code}
-from sklearn.decomposition import TruncatedSVD, LatentDirichletAllocation
+    imports = [
+        "from collections import Counter",
+        "import numpy as np",
+        "import pandas as pd",
+        "import matplotlib.pyplot as plt",
+        f"from sklearn.feature_extraction.text import {vec_code}",
+        "from sklearn.decomposition import TruncatedSVD",
+        "from sklearn.cluster import KMeans",
+        "from sklearn.metrics import silhouette_score",
+        "from sklearn.metrics.pairwise import cosine_distances",
+    ]
+    if use_lda:
+        imports.append("from sklearn.decomposition import LatentDirichletAllocation")
+    if use_pyvi:
+        imports.append("from pyvi import ViTokenizer")
 
-file_path = r"{fp_code}"
-df = pd.read_csv(file_path) if file_path.lower().endswith(".csv") else pd.read_excel(file_path)
-df = df[df["{text_col}"].notna()].copy()
+    stop_block = (_format_stopwords_block(DEFAULT_VI_STOPWORDS, "STOPWORDS_CLUSTER") + "\n\n") if remove_stopwords else ""
+    stop_arg = "list(STOPWORDS_CLUSTER)" if remove_stopwords else "None"
+    tok_line = '[ViTokenizer.tokenize(t) for t in df_cluster[cot_text].astype(str)]' if use_pyvi else '[str(t) for t in df_cluster[cot_text].astype(str)]'
+    red_line = (
+        f"reducer = {red_cls}(n_components=k, random_state=42)"
+        if use_lda
+        else "reducer = TruncatedSVD(n_components=min(k, max(2, X.shape[1] - 1), max(2, X.shape[0] - 1)), random_state=42)"
+    )
 
-texts = [{"ViTokenizer.tokenize(t)" if use_pyvi else "t"} for t in df["{text_col}"].astype(str)]
-K = {k}
+    code1 = f"""{stop_block}def trich_xuat_chu_de(duong_dan: str, cot_text: str, k: int = {k}):
+    \"\"\"Đọc dữ liệu, vector hóa văn bản và trích xuất k chủ đề.\"\"\"
+    df_cluster = pd.read_csv(duong_dan) if duong_dan.lower().endswith(".csv") else pd.read_excel(duong_dan)
+    df_cluster = df_cluster[df_cluster[cot_text].notna()].copy()
+    raw_texts = df_cluster[cot_text].astype(str).tolist()
+    texts_tok = {tok_line}
 
-vec = {vec_code}(stop_words={stop_code}, min_df=1)
-X = vec.fit_transform(texts)
-terms = np.array(vec.get_feature_names_out())
+    vec = {vec_code}(stop_words={stop_arg}, min_df=1)
+    X_mat = vec.fit_transform(texts_tok)
+    terms = np.array(vec.get_feature_names_out())
 
-reducer = {red_code}
-X_red = reducer.fit_transform(X)
+    {red_line.replace("X.", "X_mat.")}
+    X_red = reducer.fit_transform(X_mat)
+    return df_cluster, raw_texts, X_mat, X_red, terms, reducer
 
-for i, comp in enumerate(reducer.components_):
-    print(f"Chu de {{i}}:", ", ".join(terms[np.argsort(comp)[::-1][:{top_words_n}]]))
+
+df_cluster, raw_texts_cluster, X_cluster, X_red_cluster, terms_cluster, topic_model = trich_xuat_chu_de(r"{fp_code}", "{text_col}", k={k})
+for i, comp in enumerate(topic_model.components_):
+    print(f"Chủ đề {{i}}:", ", ".join(terms_cluster[np.argsort(comp)[::-1][:{top_words_n}]]))
 """
 
-    code2 = """from collections import Counter
-import matplotlib.pyplot as plt
-from sklearn.cluster import KMeans
-from sklearn.metrics import silhouette_score
-from sklearn.metrics.pairwise import cosine_distances
-
-km_labels = KMeans(n_clusters=K, random_state=42, n_init=10).fit_predict(X_red)
-print("K-Means Silhouette:", round(silhouette_score(X_red, km_labels), 4), dict(Counter(km_labels)))
-
-def kmedoids_pam_cosine(X_mat, n_clusters, max_iter=100, seed=42):
+    code2 = f"""def kmedoids_pam_cosine(X_mat: np.ndarray, n_clusters: int, max_iter: int = 100, seed: int = 42):
+    \"\"\"Thuật toán phân cụm K-Medoids (PAM) sử dụng khoảng cách Cosine.\"\"\"
     rng = np.random.default_rng(seed)
     D = cosine_distances(X_mat)
     medoids = rng.choice(len(X_mat), size=n_clusters, replace=False)
@@ -1356,32 +1571,57 @@ def kmedoids_pam_cosine(X_mat, n_clusters, max_iter=100, seed=42):
         medoids = new_m
     return np.argmin(D[:, medoids], axis=1), medoids
 
-kmed_labels, medoids = kmedoids_pam_cosine(X_red, K)
-print("K-Medoids Silhouette (cosine):", round(silhouette_score(X_red, kmed_labels, metric="cosine"), 4), dict(Counter(kmed_labels)))
 
-coords = TruncatedSVD(n_components=2, random_state=42).fit_transform(X) if X.shape[1] >= 2 else np.column_stack([X_red[:, 0], np.zeros(len(X_red))])
-fig, axes = plt.subplots(1, 2, figsize=(10.5, 4.2))
-axes[0].scatter(coords[:, 0], coords[:, 1], c=km_labels, cmap="tab10", alpha=0.8)
-axes[0].set_title("K-Means")
-axes[1].scatter(coords[:, 0], coords[:, 1], c=kmed_labels, cmap="tab10", alpha=0.8)
-axes[1].scatter(coords[medoids, 0], coords[medoids, 1], c="red", marker="X", s=120, label="Medoids")
-axes[1].set_title("K-Medoids (Cosine)")
-axes[1].legend()
-plt.tight_layout()
-plt.show()
+def chay_phan_cum(X_red: np.ndarray, raw_texts: list[str], k: int = {k}):
+    \"\"\"Chạy song song K-Means và K-Medoids (Cosine), tính điểm Silhouette.\"\"\"
+    km_labels = KMeans(n_clusters=k, random_state=42, n_init=10).fit_predict(X_red)
+    sil_km = silhouette_score(X_red, km_labels) if len(set(km_labels)) > 1 else 0.0
+
+    kmed_labels, medoids = kmedoids_pam_cosine(X_red, k)
+    sil_kmed = silhouette_score(X_red, kmed_labels, metric="cosine") if len(set(kmed_labels)) > 1 else 0.0
+
+    print(f"K-Means   Silhouette: {{sil_km:.4f}} | Phân bố: {{dict(Counter(km_labels))}}")
+    print(f"K-Medoids Silhouette: {{sil_kmed:.4f}} | Phân bố: {{dict(Counter(kmed_labels))}}")
+    print("\\nVăn bản đại diện (Medoids):")
+    for ci, mid in enumerate(medoids):
+        print(f"  Cụm {{ci}} (dòng #{{mid}}): {{raw_texts[int(mid)][:90]}}...")
+    return km_labels, kmed_labels, medoids, sil_km, sil_kmed
+
+
+km_labels, kmed_labels, medoids, sil_km, sil_kmed = chay_phan_cum(X_red_cluster, raw_texts_cluster, k={k})
 """
 
+    code3 = """def ve_bieu_do_phan_cum(X_mat, X_red, km_labels, kmed_labels, medoids, sil_km: float, sil_kmed: float) -> None:
+    \"\"\"Giảm chiều về 2D bằng SVD và vẽ biểu đồ so sánh K-Means với K-Medoids.\"\"\"
+    coords = TruncatedSVD(n_components=2, random_state=42).fit_transform(X_mat) if X_mat.shape[1] >= 2 else np.column_stack([X_red[:, 0], np.zeros(len(X_red))])
+    fig, axes = plt.subplots(1, 2, figsize=(10.5, 4.2))
+    axes[0].scatter(coords[:, 0], coords[:, 1], c=km_labels, cmap="tab10", alpha=0.8)
+    axes[0].set_title(f"K-Means (Silhouette={sil_km:.3f})")
+    axes[1].scatter(coords[:, 0], coords[:, 1], c=kmed_labels, cmap="tab10", alpha=0.8)
+    axes[1].scatter(coords[medoids, 0], coords[medoids, 1], c="red", marker="X", s=120, label="Medoids")
+    axes[1].set_title(f"K-Medoids Cosine (Silhouette={sil_kmed:.3f})")
+    axes[1].legend()
+    plt.tight_layout()
+    plt.show()
+
+
+ve_bieu_do_phan_cum(X_cluster, X_red_cluster, km_labels, kmed_labels, medoids, sil_km, sil_kmed)
+"""
+
+    stdout3 = f"Hoàn tất trực quan hóa {k} cụm văn bản trên không gian 2D."
     cells = [
-        CellSpec(markdown="Vector hóa và trích xuất chủ đề (Topic Modeling)", code=code1, stdout=stdout1),
-        CellSpec(markdown="Phân cụm K-Means & K-Medoids (Cosine) và trực quan hóa", code=code2, stdout=stdout2, images_b64=[img_b64]),
+        CellSpec(markdown="Đọc dữ liệu, vector hóa và trích xuất chủ đề", code=code1, stdout=stdout1),
+        CellSpec(markdown="Phân cụm văn bản bằng K-Means và K-Medoids (Cosine)", code=code2, stdout=stdout2),
+        CellSpec(markdown="Trực quan hóa kết quả phân cụm trên không gian 2D", code=code3, stdout=stdout3, images_b64=[img_b64]),
     ]
     return TaskResult(
-        default_heading="Câu 3: Gom nhóm văn bản & Trích xuất chủ đề",
+        default_heading="Gom nhóm văn bản & Trích xuất chủ đề",
         task_type="clustering",
         summary_text=f"{stdout1}\n\n{'=' * 55}\n{stdout2}",
         cells=cells,
         preview_pngs=[png_bytes],
         export_df=out_df,
+        imports=imports,
     )
 
 
@@ -1488,54 +1728,97 @@ def run_ner_spacy(
 
     stdout = "\n".join(lines)
     fp_code = _path_for_code(ann_path, use_relative_path)
-    code = f"""import json
-import spacy
-from spacy.training import Example
-from spacy.util import minibatch, compounding
+    imports = [
+        "import json",
+        "import spacy",
+        "from spacy.training import Example",
+        "from spacy.util import minibatch, compounding",
+    ]
 
-with open(r"{fp_code}", "r", encoding="utf-8") as f:
-    raw_data = json.load(f)
+    split_idx = lines.index("\n=== KẾT QUẢ NHẬN DIỆN THỰC THỂ (NER) TRÊN CÂU TEST ===")
+    stdout_ner_1 = f"Đã nạp {len(spacy_data)} mẫu huấn luyện từ Label Studio (đã loại bỏ nhãn 'O')."
+    stdout_ner_2 = "\n".join(lines[:split_idx])
+    stdout_ner_3 = "\n".join(lines[split_idx:]).strip()
 
-spacy_data = []
-for item in raw_data:
-    text = item["data"]["text"]
-    entities = []
-    for res in item["annotations"][0]["result"]:
-        if res.get("type") == "labels":
-            lbl = res["value"]["labels"][0]
-            if lbl != "O":
-                entities.append((res["value"]["start"], res["value"]["end"], lbl))
-    spacy_data.append((text, {{"entities": entities}}))
+    code_ner_1 = f"""def doc_json_label_studio(duong_dan: str) -> list[tuple[str, dict]]:
+    \"\"\"Đọc file JSON xuất từ Label Studio và lọc bỏ nhãn 'O'.\"\"\"
+    with open(duong_dan, "r", encoding="utf-8") as f:
+        raw_data = json.load(f)
 
-nlp = spacy.blank("vi")
-ner = nlp.add_pipe("ner")
-for _, ann in spacy_data:
-    for _, _, lbl in ann["entities"]:
-        ner.add_label(lbl)
+    spacy_data = []
+    for item in raw_data:
+        text = item.get("data", {{}}).get("text", "")
+        anns = item.get("annotations", [])
+        if not text or not anns:
+            continue
+        entities = []
+        for res in anns[0].get("result", []):
+            if res.get("type") == "labels":
+                val = res.get("value", {{}})
+                lbls = val.get("labels", [])
+                if lbls and lbls[0] != "O":
+                    entities.append((int(val["start"]), int(val["end"]), lbls[0]))
+        spacy_data.append((text, {{"entities": entities}}))
+    return spacy_data
 
-optimizer = nlp.begin_training()
-for epoch in range({epochs}):
-    losses = {{}}
-    for batch in minibatch(spacy_data, size=compounding(1.0, 4.0, 1.5)):
-        for txt, ann in batch:
-            doc = nlp.make_doc(txt)
-            nlp.update([Example.from_dict(doc, ann)], sgd=optimizer, drop=0.2, losses=losses)
-    if (epoch + 1) % max(1, {epochs} // 5) == 0 or epoch == {epochs} - 1:
-        print(f"Epoch {{epoch+1:02d}}/{epochs} | Loss: {{losses.get('ner', 0):.4f}}")
 
-test_sentences = {test_sents}
-for s in test_sentences:
-    doc = nlp(s)
-    print("\\nCau:", s)
-    for ent in doc.ents:
-        print(f"  -> {{ent.text}} ({{ent.label_}})")
+spacy_data = doc_json_label_studio(r"{fp_code}")
+print(f"Đã nạp {{len(spacy_data)}} mẫu huấn luyện từ Label Studio.")
 """
+
+    code_ner_2 = f"""def huan_luyen_ner_tieng_viet(spacy_data: list[tuple[str, dict]], epochs: int = {epochs}):
+    \"\"\"Khởi tạo mô hình spaCy tiếng Việt trống và huấn luyện pipe NER.\"\"\"
+    nlp_model = spacy.blank("vi")
+    ner = nlp_model.add_pipe("ner")
+    for _, ann in spacy_data:
+        for _, _, lbl in ann["entities"]:
+            ner.add_label(lbl)
+
+    optimizer = nlp_model.begin_training()
+    for epoch in range(epochs):
+        losses = {{}}
+        for batch in minibatch(spacy_data, size=compounding(1.0, 4.0, 1.5)):
+            for txt, ann in batch:
+                doc = nlp_model.make_doc(txt)
+                try:
+                    nlp_model.update([Example.from_dict(doc, ann)], sgd=optimizer, drop=0.2, losses=losses)
+                except Exception:
+                    continue
+        if (epoch + 1) % max(1, epochs // 5) == 0 or epoch == epochs - 1:
+            print(f"Epoch {{epoch+1:02d}}/{{epochs}} | Loss NER: {{losses.get('ner', 0.0):.4f}}")
+    return nlp_model
+
+
+nlp_ner = huan_luyen_ner_tieng_viet(spacy_data, epochs={epochs})
+"""
+
+    code_ner_3 = f"""def du_bao_thuc_the(nlp_model, ds_cau_test: list[str]) -> None:
+    \"\"\"Chạy mô hình NER đã huấn luyện trên các câu kiểm thử.\"\"\"
+    for cau in ds_cau_test:
+        doc = nlp_model(cau)
+        print("\\nCâu:", cau)
+        if doc.ents:
+            for ent in doc.ents:
+                print(f"  -> {{ent.text:<25}} : {{ent.label_}}")
+        else:
+            print("  -> (Không tìm thấy thực thể nào)")
+
+
+ds_cau_test = {test_sents}
+du_bao_thuc_the(nlp_ner, ds_cau_test)
+"""
+
     return TaskResult(
         default_heading="Nhận diện thực thể tên riêng (NER với spaCy)",
         task_type="ner_spacy",
         summary_text=stdout,
-        cells=[CellSpec(markdown="Chuyển đổi Label Studio JSON và huấn luyện spaCy NER", code=code, stdout=stdout)],
+        cells=[
+            CellSpec(markdown="Đọc dữ liệu gán nhãn từ Label Studio JSON", code=code_ner_1, stdout=stdout_ner_1),
+            CellSpec(markdown="Huấn luyện mô hình NER tiếng Việt với spaCy", code=code_ner_2, stdout=stdout_ner_2),
+            CellSpec(markdown="Kiểm thử nhận diện thực thể trên câu mới", code=code_ner_3, stdout=stdout_ner_3),
+        ],
         export_df=pd.DataFrame(export_rows),
+        imports=imports,
     )
 
 
@@ -1558,21 +1841,36 @@ def run_pos_tagging(text: str) -> TaskResult:
         rows.append({"Từ": w, "Nhãn POS": t, "Giải thích": desc})
     stdout = "\n".join(lines)
 
-    code = f"""from pyvi import ViTokenizer, ViPosTagger
+    imports = ["import pandas as pd", "from pyvi import ViTokenizer, ViPosTagger"]
+    code_pos_1 = f"""MO_TA_NHAN_POS = {POS_TAG_DESCRIPTIONS!r}
 
-text = {repr(clean_text)}
-tok_text = ViTokenizer.tokenize(text)
-words, tags = ViPosTagger.postagging(tok_text)
 
-for w, t in zip(words, tags):
-    print(f"{{w:<20}} -> {{t}}")
+def gan_nhan_tu_loai(van_ban: str) -> pd.DataFrame:
+    \"\"\"Tách từ ghép và gán nhãn từ loại tiếng Việt bằng PyVi.\"\"\"
+    van_ban_tok = ViTokenizer.tokenize(van_ban)
+    ds_tu, ds_nhan = ViPosTagger.postagging(van_ban_tok)
+    bang = [
+        {{"Từ": tu, "Nhãn POS": nhan, "Giải thích": MO_TA_NHAN_POS.get(nhan, "Khác")}}
+        for tu, nhan in zip(ds_tu, ds_nhan)
+    ]
+    return pd.DataFrame(bang)
 """
+
+    code_pos_2 = f"""van_ban_pos = {repr(clean_text)}
+df_pos = gan_nhan_tu_loai(van_ban_pos)
+print(df_pos.to_string(index=False))
+"""
+
     return TaskResult(
         default_heading="Gán nhãn từ loại tiếng Việt (POS Tagging)",
         task_type="pos_tagging",
         summary_text=stdout,
-        cells=[CellSpec(markdown="Gán nhãn từ loại tiếng Việt bằng PyVi", code=code, stdout=stdout)],
+        cells=[
+            CellSpec(markdown="Xây dựng hàm gán nhãn từ loại tiếng Việt (PyVi)", code=code_pos_1, stdout="Đã định nghĩa hàm gan_nhan_tu_loai()."),
+            CellSpec(markdown="Thực thi và hiển thị bảng kết quả POS Tagging", code=code_pos_2, stdout=stdout),
+        ],
         export_df=pd.DataFrame(rows),
+        imports=imports,
     )
 
 
@@ -1624,25 +1922,65 @@ def run_med(s1: str, s2: str, sub_cost: int = 1) -> TaskResult:
         lines.append(f"  {idx}. {op}")
     stdout = "\n".join(lines)
 
-    code = f"""def min_edit_distance(s1, s2, sub_cost={sub_cost}):
+    code_med_1 = f"""def tinh_med_va_truy_vet(s1: str, s2: str, sub_cost: int = {sub_cost}):
+    \"\"\"Tính Minimum Edit Distance bằng quy hoạch động và truy vết phép biến đổi.\"\"\"
     n, m = len(s1), len(s2)
     dp = [[0] * (m + 1) for _ in range(n + 1)]
-    for i in range(n + 1): dp[i][0] = i
-    for j in range(m + 1): dp[0][j] = j
+    for i in range(n + 1):
+        dp[i][0] = i
+    for j in range(m + 1):
+        dp[0][j] = j
+
     for i in range(1, n + 1):
         for j in range(1, m + 1):
             cost = 0 if s1[i - 1] == s2[j - 1] else sub_cost
             dp[i][j] = min(dp[i - 1][j] + 1, dp[i][j - 1] + 1, dp[i - 1][j - 1] + cost)
-    return dp[n][m], dp
 
-dist, dp_table = min_edit_distance({repr(s1)}, {repr(s2)}, sub_cost={sub_cost})
-print("Minimum Edit Distance =", dist)
-for row in dp_table:
-    print(row)
+    buoc_bien_doi = []
+    i, j = n, m
+    while i > 0 or j > 0:
+        if i > 0 and j > 0:
+            cost = 0 if s1[i - 1] == s2[j - 1] else sub_cost
+            if dp[i][j] == dp[i - 1][j - 1] + cost:
+                buoc_bien_doi.append(f"Giữ '{{s1[i - 1]}}'" if cost == 0 else f"Thay '{{s1[i - 1]}}' -> '{{s2[j - 1]}}' (+{{sub_cost}})")
+                i -= 1
+                j -= 1
+                continue
+        if i > 0 and dp[i][j] == dp[i - 1][j] + 1:
+            buoc_bien_doi.append(f"Xóa '{{s1[i - 1]}}' (+1)")
+            i -= 1
+        else:
+            buoc_bien_doi.append(f"Chèn '{{s2[j - 1]}}' (+1)")
+            j -= 1
+    buoc_bien_doi.reverse()
+    return dp[n][m], dp, buoc_bien_doi
 """
+
+    code_med_2 = f"""def in_bang_quy_hoach_dong(s1: str, s2: str, dp: list[list[int]], dist: int, buoc_bien_doi: list[str]) -> None:
+    \"\"\"In bảng quy hoạch động MED và các bước biến đổi tối ưu.\"\"\"
+    print(f"Minimum Edit Distance('{{s1}}' -> '{{s2}}', sub_cost={sub_cost}) = {{dist}}\\n")
+    header = "      " + " ".join(f"{{ch:>3}}" for ch in ("#" + s2))
+    print(header)
+    print("-" * len(header))
+    for ri, ch in enumerate("#" + s1):
+        print(f"  {{ch:>2}} | " + " ".join(f"{{val:>3}}" for val in dp[ri]))
+    print("\\nCác bước biến đổi tối ưu:")
+    for idx, buoc in enumerate(buoc_bien_doi, 1):
+        print(f"  {{idx}}. {{buoc}}")
+
+
+s1_med, s2_med = {repr(s1)}, {repr(s2)}
+dist_med, dp_med, ops_med = tinh_med_va_truy_vet(s1_med, s2_med, sub_cost={sub_cost})
+in_bang_quy_hoach_dong(s1_med, s2_med, dp_med, dist_med, ops_med)
+"""
+
     return TaskResult(
         default_heading=f"Tính Minimum Edit Distance ('{s1}' -> '{s2}')",
         task_type="med",
         summary_text=stdout,
-        cells=[CellSpec(markdown="Tính khoảng cách chỉnh sửa tối thiểu (Minimum Edit Distance)", code=code, stdout=stdout)],
+        cells=[
+            CellSpec(markdown="Xây dựng hàm tính Minimum Edit Distance và truy vết", code=code_med_1, stdout="Đã định nghĩa hàm tinh_med_va_truy_vet()."),
+            CellSpec(markdown="Tính toán và hiển thị bảng quy hoạch động MED", code=code_med_2, stdout=stdout),
+        ],
+        imports=[],
     )
